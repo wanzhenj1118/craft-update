@@ -1,13 +1,14 @@
 #!/bin/bash
-# craft-update — auto-updater for PdfCraft, PhotoCraft and WordCraft (github.com/storytold).
+# craft-update — auto-updater for PdfCraft, PhotoCraft, WordCraft and DeckCraft (github.com/storytold).
 #
 # Upstream only offers "Help ▸ Check for updates", which opens the release page,
 # so this script does the rest: it asks GitHub for the newest release, downloads
 # the official macOS universal DMG, checks its SHA-256 digest, the Developer ID
 # signature (pinned to the upstream Team ID) and notarization, then swaps the
-# app in /Applications. If the app is open, the verified update is staged and
-# installed on a later run, after you quit it. The previous version is kept as
-# a backup so it can be rolled back.
+# app in /Applications. If the app is open, it quits the app, installs the
+# verified update, and reopens it. The previous version is kept as a backup
+# (stored without the .app suffix so macOS doesn't register duplicate apps) so
+# it can be rolled back.
 #
 # Usage: craft-update [run|check|status|rollback <App>]
 #   run       check, download and install (default; the LaunchAgent runs this)
@@ -23,7 +24,8 @@ export LC_ALL=C
 # name|GitHub repo|asset prefix|bundle id
 APPS="PdfCraft|storytold/pdfcraft|pdfcraft|ai.storyteller.pdfcraft
 PhotoCraft|storytold/photocraft|photocraft|ai.storyteller.photocraft
-WordCraft|storytold/wordcraft|wordcraft|ai.storyteller.wordcraft"
+WordCraft|storytold/wordcraft|wordcraft|ai.storyteller.wordcraft
+DeckCraft|storytold/deckcraft|deckcraft|ai.storyteller.deckcraft"
 TEAM_ID=DJ6XS33FX8 # Learning Machines LLC, signer of the official builds
 
 APPS_DIR=${CRAFT_UPDATE_APPS_DIR:-/Applications}
@@ -49,6 +51,46 @@ app_version() {
 
 is_running() {
 	pgrep -x "$1" >/dev/null 2>&1
+}
+
+quit_app() { # name bundle-id
+	local name=$1 bundle=$2 i
+	osascript -l JavaScript -e "
+		ObjC.import('AppKit');
+		var apps = \$.NSRunningApplication.runningApplicationsWithBundleIdentifier('$bundle');
+		for (var i = 0; i < apps.count; i++) {
+			apps.objectAtIndex(i).terminate();
+		}
+	" >/dev/null 2>&1 || true
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		is_running "$name" || return 0
+		sleep 0.5
+	done
+	log "$name: graceful quit timed out, sending SIGTERM"
+	pkill -TERM -x "$name" 2>/dev/null || true
+	for i in 1 2 3 4 5 6; do
+		is_running "$name" || return 0
+		sleep 0.5
+	done
+	log "$name: still running, sending SIGKILL"
+	pkill -KILL -x "$name" 2>/dev/null || true
+	for i in 1 2 3 4; do
+		is_running "$name" || return 0
+		sleep 0.5
+	done
+	! is_running "$name"
+}
+
+reopen_app() { # path
+	open -a "$1" >/dev/null 2>&1 || log "warning: could not reopen $1"
+}
+
+backup_app_path() { # name dir
+	if [ -d "$2/backup/$1.app.bak" ]; then
+		echo "$2/backup/$1.app.bak"
+	elif [ -d "$2/backup/$1.app" ]; then
+		echo "$2/backup/$1.app"
+	fi
 }
 
 # ver_gt A B: true if version A is newer than B (numeric x.y.z).
@@ -226,8 +268,11 @@ stage_update() { # name bundle-id version url digest dir
 # Remove the previous backup. macOS may refuse to delete a protected app
 # bundle, in which case it goes to the Trash instead.
 drop_backup() { # dir
-	local b="$1/backup"
+	local b="$1/backup" app
 	[ -e "$b" ] || return 0
+	for app in "$b"/*.app; do
+		[ -d "$app" ] && "$LSREGISTER" -u "$app" >/dev/null 2>&1 || true
+	done
 	rm -rf "$b" 2>/dev/null && return 0
 	mv "$b" "$HOME/.Trash/craft-update backup $(date +%Y%m%d-%H%M%S)" 2>/dev/null && return 0
 	log "warning: could not remove old backup $b"
@@ -236,44 +281,60 @@ drop_backup() { # dir
 
 install_staged() { # name bundle-id dir
 	local name=$1 bundle=$2 dir=$3
-	local new="$dir/staged/$name.app" dest="$APPS_DIR/$name.app" ver old_ver=""
+	local new="$dir/staged/$name.app" dest="$APPS_DIR/$name.app" ver old_ver="" was_running=0
 	ver=$(cat "$dir/staged/version")
 
-	if is_running "$name"; then
-		if [ "$(cat "$dir/notified" 2>/dev/null)" != "$ver" ]; then
-			notify "$name $ver 已准备好" "退出 $name 后会自动安装新版本"
-			echo "$ver" >"$dir/notified"
-		fi
-		log "$name: app is open; $ver stays staged until it quits"
-		return 0
-	fi
-
-	# The staged copy may have waited a while; check it again before use.
+	# Verify the staged copy before touching the running app or /Applications.
 	if ! verify_app "$name" "$bundle" "$ver" "$new"; then
+		"$LSREGISTER" -u "$new" >/dev/null 2>&1 || true
 		rm -rf "$dir/staged"
 		return 1
 	fi
+
 	if [ -d "$dest" ]; then
 		old_ver=$(app_version "$dest")
 		if ! drop_backup "$dir"; then
 			log "$name: skipping install, old backup is in the way"
 			return 1
 		fi
-		mkdir "$dir/backup"
-		if ! mv "$dest" "$dir/backup/$name.app"; then
+	fi
+
+	if is_running "$name"; then
+		was_running=1
+		log "$name: quitting running app to install $ver"
+		if ! quit_app "$name" "$bundle"; then
+			log "$name: could not quit running app; keeping $ver staged"
+			return 1
+		fi
+	fi
+
+	if [ -d "$dest" ]; then
+		mkdir -p "$dir/backup"
+		if ! mv "$dest" "$dir/backup/$name.app.bak"; then
 			log "$name: could not move the current app out of $APPS_DIR"
+			rm -rf "$dir/backup"
+			if [ "$was_running" = 1 ] && [ -d "$dest" ]; then reopen_app "$dest"; fi
 			return 1
 		fi
 		echo "$old_ver" >"$dir/backup/version"
 	fi
+	"$LSREGISTER" -u "$new" >/dev/null 2>&1 || true
 	if [ -e "$dest" ] || ! mv "$new" "$dest"; then
 		log "$name: install failed, restoring $old_ver"
-		if [ -n "$old_ver" ] && [ ! -e "$dest" ]; then mv "$dir/backup/$name.app" "$dest"; fi
+		if [ -n "$old_ver" ] && [ ! -e "$dest" ]; then
+			mv "$dir/backup/$name.app.bak" "$dest"
+			rm -rf "$dir/backup"
+		fi
+		if [ "$was_running" = 1 ] && [ -d "$dest" ]; then reopen_app "$dest"; fi
 		return 1
 	fi
 	rm -rf "$dir/staged" "$dir/notified"
 	"$LSREGISTER" -f "$dest" >/dev/null 2>&1 || true
 	log "$name: updated ${old_ver:-(none)} -> $ver"
+	if [ "$was_running" = 1 ]; then
+		reopen_app "$dest"
+		log "$name: reopened $ver"
+	fi
 	notify "$name 已更新到 $ver" "${old_ver:+旧版本 $old_ver 已备份，可用 craft-update rollback $name 还原}"
 }
 
@@ -365,7 +426,7 @@ cmd_status() {
 }
 
 cmd_rollback() { # name
-	local name=${1:-} dir dest cur prev
+	local name=${1:-} dir dest backup_app cur prev
 	if [ -z "$name" ] || [ -z "$(app_field "$name" 1)" ]; then
 		echo "usage: craft-update rollback <$(echo "$APPS" | cut -d'|' -f1 | paste -sd'|' -)>" >&2
 		return 2
@@ -373,7 +434,8 @@ cmd_rollback() { # name
 	lock
 	dir="$STATE/$name"
 	dest="$APPS_DIR/$name.app"
-	if [ ! -d "$dir/backup/$name.app" ]; then
+	backup_app=$(backup_app_path "$name" "$dir")
+	if [ -z "$backup_app" ]; then
 		echo "$name: no backup to roll back to" >&2
 		return 1
 	fi
@@ -387,7 +449,8 @@ cmd_rollback() { # name
 		rm -rf "$dir/rolled-back"
 		mv "$dest" "$dir/rolled-back" || return 1
 	fi
-	mv "$dir/backup/$name.app" "$dest" || return 1
+	"$LSREGISTER" -u "$backup_app" >/dev/null 2>&1 || true
+	mv "$backup_app" "$dest" || return 1
 	rm -rf "$dir/backup" "$dir/staged"
 	rm -rf "$dir/rolled-back" 2>/dev/null ||
 		mv "$dir/rolled-back" "$HOME/.Trash/$name $cur (rolled back)" 2>/dev/null

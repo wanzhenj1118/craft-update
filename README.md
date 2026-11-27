@@ -1,6 +1,6 @@
 # craft-update
 
-给 macOS 上的 [PdfCraft](https://github.com/storytold/pdfcraft)、[PhotoCraft](https://github.com/storytold/photocraft) 和 [WordCraft](https://github.com/storytold/wordcraft) 用的自动更新器。
+给 macOS 上的 [PdfCraft](https://github.com/storytold/pdfcraft)、[PhotoCraft](https://github.com/storytold/photocraft)、[WordCraft](https://github.com/storytold/wordcraft) 和 [DeckCraft](https://github.com/storytold/deckcraft) 用的自动更新器。
 
 要加 storytold 的其他 app，在脚本开头的 `APPS` 里加一行 `名字|仓库|资源前缀|bundle id` 即可（前提是同样发布 `<前缀>-X.Y.Z-macos-universal.dmg`、由同一个 Team ID 签名）。
 
@@ -8,8 +8,8 @@
 
 - 登录时和之后每小时检查一次 GitHub Release，只认 `<名字>-X.Y.Z-macos-universal.dmg`
 - 下载后核对 SHA-256、Developer ID 签名（锁定 Team ID `DJ6XS33FX8`）和苹果公证，任何一项不对就放弃
-- app 开着时只暂存，退出后下一次运行再安装
-- 保留上一个版本，可以回滚；回滚的版本会被跳过，等更新的版本出来再升级
+- 校验通过后直接安装；如果 app 正在运行，会自动退出、更新并重新打开
+- 保留上一个版本（存放为 `.app.bak` 避免被系统重复索引），可以回滚；回滚的版本会被跳过，等更新的版本出来再升级
 
 只依赖系统自带的 `bash`、`curl`、`jq`、`codesign`、`spctl`、`diskutil`。
 
